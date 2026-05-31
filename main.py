@@ -1,145 +1,170 @@
 import os
+import time
 import requests
+import speech_recognition as sr
+import pygame
 import google.generativeai as genai
 from dotenv import load_dotenv
 
-# .envファイルから環境変数を読み込む
+# 1. 環境変数の読み込みとGeminiの設定
 load_dotenv()
-
-# 1. Gemini APIの設定
-api_key = os.environ.get("GEMINIAPI_KEY")
-if not api_key:
-    raise ValueError("GEMINIAPI_KEY が .env に設定されていません")
-
+api_key = os.environ.get("GEMINI_API_KEYS")
 genai.configure(api_key=api_key)
-model = genai.GenerativeModel('gemini-2.5-flash')
 
-# リクエストのタイムアウト設定（秒）
-REQUEST_TIMEOUT = 30
+# ずんだもん用のシステム指示
+model = genai.GenerativeModel(
+    model_name='gemini-2.5-flash',
+    system_instruction=(
+        "あなたは「ずんだもん」というキャラクターです。フレンドリーで少し生意気な口調で、語尾には必ず『〜なのだ』『〜のだ』をつけて、"
+        "音声読み上げに適した短い文章（2〜3文程度）で簡潔に答えてください。"
+    )
+)
 
-# VOICEVOXの設定（ローカルサーバー）
+# VOICEVOXの設定
 VOICEVOX_URL = "http://127.0.0.1:50021"
-SPEAKER_ID = 3  # 3番が「ずんだもん（ノーマル）」
+SPEAKER_ID = 3  # ずんだもん（ノーマル）
+WAV_PATH = "response.wav"
 
-def generate_zundamon_voice(text, output_path="zundamon.wav"):
-    """
-    テキストをずんだもんの音声（WAV）に変換して保存する関数（バックグラウンド処理用）
-    
-    Args:
-        text (str): 合成対象のテキスト
-        output_path (str): 出力ファイルパス
-    
-    Returns:
-        bool: 成功時 True、失敗時 False
-    """
-    # 入力バリデーション
-    if not text or not isinstance(text, str) or text.strip() == "":
-        print("エラーなのだ... テキストが空です")
-        return False
-    
+def play_audio(file_path):
+    """音声を仮想オーディオケーブル（またはスピーカー）に出力する関数"""
     try:
-        # ① 音声合成用のクエリを作成
-        query_payload = {"text": text, "speaker": SPEAKER_ID}
-        query_response = requests.post(
-            f"{VOICEVOX_URL}/audio_query", 
-            params=query_payload,
-            timeout=REQUEST_TIMEOUT
-        )
-        query_response.raise_for_status()
-        query_data = query_response.json()
+        # VTube Studioと同期させるため、デバイス名を指定して初期化
+        pygame.mixer.pre_init(frequency=44100, size=-16, channels=2, devicename="CABLE Input (VB-Audio Virtual Cable)")
+        pygame.mixer.init()
+        
+        pygame.mixer.music.load(file_path)
+        pygame.mixer.music.play()
+        while pygame.mixer.music.get_busy():
+            time.sleep(0.1)
+        pygame.mixer.quit()
+    except Exception as e:
+        print(f"【音声再生エラー】再生に失敗したなのだ（デバイス名を確認してほしいのだ）: {e}")
 
-        # ② クエリを元に音声波形を生成
-        synth_payload = {"speaker": SPEAKER_ID}
-        # イントネーションなどの細かなパラメータ(query_data)を辞書としてそのまま送信
-        synth_response = requests.post(
-            f"{VOICEVOX_URL}/synthesis", 
-            params=synth_payload, 
-            json=query_data,
-            timeout=REQUEST_TIMEOUT
-        )
-        synth_response.raise_for_status()
+def text_to_speech(text, output_path=WAV_PATH):
+    """VOICEVOX APIを使ってテキストを音声ファイルに変換する"""
+    try:
+        query_res = requests.post(f"{VOICEVOX_URL}/audio_query", params={"text": text, "speaker": SPEAKER_ID})
+        query_res.raise_for_status()
+        query_data = query_res.json()
 
-        # ③ 音声データをファイルに書き込み
+        synth_res = requests.post(f"{VOICEVOX_URL}/synthesis", params={"speaker": SPEAKER_ID}, json=query_data)
+        synth_res.raise_for_status()
+
         with open(output_path, "wb") as f:
-            f.write(synth_response.content)
-        
-        print(f"成功なのだ！ 音声ファイル『{output_path}』を保存したのだ。")
+            f.write(synth_res.content)
         return True
-
-    except requests.exceptions.Timeout:
-        print(f"エラーなのだ... リクエストがタイムアウトしました（{REQUEST_TIMEOUT}秒以上かかった）")
-        return False
-    except requests.exceptions.ConnectionError:
-        print(f"エラーなのだ... VOICEVOXが起動しているか確認してほしいのだ（接続失敗）")
-        return False
-    except requests.exceptions.RequestException as e:
-        print(f"エラーなのだ... VOICEVOXのリクエスト中にエラーが発生しました: {e}")
-        return False
-    except IOError as e:
-        print(f"エラーなのだ... ファイル保存に失敗しました: {e}")
-        return False
     except Exception as e:
-        print(f"予期しないエラーが発生しました: {e}")
+        print(f"【エラー】VOICEVOXとの連携に失敗したのだ: {e}")
         return False
 
-def get_gemini_response(prompt):
-    """
-    Gemini APIにプロンプトを投げて回答を取得する関数
+def process_ai_stream(user_text):
+    """ユーザーのテキストを受け取ってGemini→VOICEVOXで返答する共通処理"""
+    print("[思考中] Geminiが考えているのだ...")
+    response = model.generate_content(user_text)
+    reply_text = response.text.strip()
+    print(f"ずんだもん: {reply_text}")
+
+    print("[発声中] 喋るのだ！")
+    if text_to_speech(reply_text):
+        play_audio(WAV_PATH)
+
+def handle_text_mode():
+    """1. 手入力（テキスト入力）モードの処理"""
+    print("\n--- ⌨️ 手入力モード起動なのだ！ ---")
+    print("メッセージを入力してEnterを押してほしいのだ。（終了するには『終了』か『バイバイ』、または Ctrl+C）")
     
-    Args:
-        prompt (str): プロンプト文字列
+    while True:
+        user_text = input("\nあなた（テキスト入力）: ").strip()
+        if not user_text:
+            continue
+            
+        if "終了" in user_text or "バイバイ" in user_text:
+            break
+            
+        process_ai_stream(user_text)
+
+def handle_voice_mode():
+    """2. 音声入力（マイク入力）モードの処理"""
+    recognizer = sr.Recognizer()
+    mic = sr.Microphone()
+
+    print("\n--- 🎤 音声入力モード起動なのだ！ ---")
+    print("マイクに向かって話しかけてみてほしいのだ...（終了するには『終了』と発言するか Ctrl+C）")
+
+    with mic as source:
+        recognizer.adjust_for_ambient_noise(source, duration=1)
+        
+        while True:
+            try:
+                print("\n[待機中] 聞いているのだ...")
+                audio = recognizer.listen(source, phrase_time_limit=10)
+                
+                print("[認識中] 言葉を解析しているのだ...")
+                user_text = recognizer.recognize_google(audio, language="ja-JP")
+                print(f"あなた（音声入力）: {user_text}")
+
+                if "終了" in user_text or "バイバイ" in user_text:
+                    break
+
+                process_ai_stream(user_text)
+
+            except sr.UnknownValueError:
+                pass  # 聞き取れなかった場合はスルーして待機に戻る
+            except sr.RequestError as e:
+                print(f"音声認識サービスのエラーなのだ: {e}")
+                time.sleep(2)
+
+def execute_closing_ceremony():
+    """💡 Ctrl+C や終了ワードを検知したときに、Geminiで終了の挨拶を作って喋る関数"""
+    print("\n\n[中断検知] 終了処理に入ったのだ！Geminiで挨拶を生成中...")
     
-    Returns:
-        str: Geminiの回答テキスト、またはエラー時は None
-    """
-    if not prompt or not isinstance(prompt, str) or prompt.strip() == "":
-        print("エラーなのだ... プロンプトが空です")
-        return None
-    
+    closing_reply = "お疲れ様でしたなのだ！また一緒におしゃべりしようこなのだ！" # バックアップ
     try:
-        gemini_response = model.generate_content(prompt)
+        # Geminiに最後の挨拶を考えてもらう
+        closing_prompt = "ユーザーが対話システムを終了しようとしています。これまでの感謝を伝えつつ、ずんだもんらしく終わりの挨拶を考えて喋ってほしいのだ。"
+        response = model.generate_content(closing_prompt)
+        closing_reply = response.text.strip()
+    except Exception as api_err:
+        print(f"【システム警告】終了セリフの自動生成に失敗したため、固定の挨拶を使用するのだ: {api_err}")
         
-        # レスポンスの検証
-        if not gemini_response or not hasattr(gemini_response, 'text'):
-            print("エラーなのだ... Geminiからの応答が不正です")
-            return None
-        
-        answer_text = gemini_response.text.strip()
-        
-        if not answer_text:
-            print("エラーなのだ... Geminiが空の回答を返しました")
-            return None
-        
-        return answer_text
+    print(f"ずんだもん: {closing_reply}")
     
-    except ValueError as e:
-        # APIキーエラーなど
-        print(f"エラーなのだ... Gemini APIの設定エラー: {e}")
-        return None
-    except Exception as e:
-        print(f"エラーなのだ... Gemini APIへのリクエスト中にエラーが発生しました: {e}")
-        return None
+    # 最後の挨拶専用のファイル名（closing.wav）で再生
+    if text_to_speech(closing_reply, "closing.wav"):
+        print("[発声中] 最後の挨拶を喋っているのだ...")
+        play_audio("closing.wav")
 
-
-# --- メイン処理 ---
 if __name__ == "__main__":
-    # Geminiにずんだもんっぽいセリフを作ってもらう
-    prompt = "ずんだもちの魅力を、ずんだもんの口調（語尾に『〜なのだ』をつける）で1文で短く教えて"
-    print("Geminiが考え中...")
-    
-    # Gemini APIに問い合わせ
-    answer_text = get_gemini_response(prompt)
-    
-    if answer_text is None:
-        print("Geminiからの回答取得に失敗したため、処理を中止します。")
-    else:
-        print(f"Geminiの回答: {answer_text}")
+    # VOICEVOX起動確認
+    try:
+        requests.get(VOICEVOX_URL)
+    except requests.exceptions.ConnectionError:
+        print("【警告】VOICEVOXアプリが起動していないのだ！起動してからもう一度実行してほしいのだ。")
+        exit()
 
-        # バックグラウンドで音声に変換
-        print("VOICEVOXで音声に変換中...")
-        success = generate_zundamon_voice(answer_text)
-        
-        if success:
-            print("全ての処理が完了しました！")
+    print("\n=========================================")
+    print("     ずんだもんAI対話システム (切替版)    ")
+    print("=========================================")
+    print("1 : ⌨️ 手入力（テキストでタイピング）")
+    print("2 : 🎤 音声入力（マイクで話しかける）")
+    
+    choice = input("モードを選んで数字を入力してほしいのだ (1 or 2): ").strip()
+    
+    # 全体を一つの大きな try-except で包むことで、どこで Ctrl+C が押されても確実にキャッチします
+    try:
+        if choice == "1":
+            handle_text_mode()
+        elif choice == "2":
+            handle_voice_mode()
         else:
-            print("音声変換に失敗しました。")
+            print("正しい数字を選んでほしかったのだ！終了するのだ。")
+            exit()
+            
+        # 通常の終了ワード（バイバイなど）でループを抜けてきた場合もここで挨拶
+        execute_closing_ceremony()
+
+    except KeyboardInterrupt:
+        # 💡 実行中にいつでも「Ctrl + C」が押されたらここへ強制ジャンプ！
+        execute_closing_ceremony()
+        
+    print("[システム] 安全にシステムを終了したのだ。おつかれさまでした！")
